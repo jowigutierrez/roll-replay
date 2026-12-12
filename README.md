@@ -1,6 +1,6 @@
 # Roll Replay: a BJJ position classifier
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://jll4tzgqzhopr3dram9s5l.streamlit.app/)
+[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://roll-replay.streamlit.app/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Test macro-F1](https://img.shields.io/badge/test_macro--F1-0.7691-brightgreen.svg)](phase2/final-pipeline.md)
 [![Hugging Face model](https://img.shields.io/badge/%F0%9F%A4%97_weights-bjj--position--classifier-yellow.svg)](https://huggingface.co/jowigutierrez/bjj-position-classifier)
@@ -8,7 +8,11 @@
 [![Data: Ljubljana BJJ Positions](https://img.shields.io/badge/data-Ljubljana_BJJ_Positions_(CC_BY--NC--SA)-lightgrey.svg)](https://vicos.si/resources/jiujitsu/)
 [![Code: MIT](https://img.shields.io/badge/code-MIT-yellow.svg)](LICENSE)
 
-> **Try it: [live demo](https://jll4tzgqzhopr3dram9s5l.streamlit.app/)** (Streamlit, free CPU tier: it analyses
+![Roll Replay on a held-out test camera: the model's position call next to the ground truth, frame by frame](assets/truth_vs_model.gif)
+
+*A test camera the model never saw in training (Ljubljana BJJ Positions, stream 13, frames 276–725): the model's call next to the ground truth, frame by frame. **87% of frames right on this clip** (368 of 422); over the full test set, **0.7691 macro-F1**. [Full-quality MP4](assets/truth_vs_model.mp4).*
+
+> **Try it: [live demo](https://roll-replay.streamlit.app/)** (Streamlit, free CPU tier: it analyses
 > 10 s of your video in about 3 minutes; outside the dataset, labels are
 > unvalidated).
 >
@@ -20,7 +24,7 @@
 > athletes) it scores **test macro-F1 0.7691** (accuracy 0.8244, n = 43,901 frames, one run
 > with frozen settings).
 >
-> **The data is not mine.** Training and test data is the
+> **Data:** training and test data come from the
 > [Ljubljana BJJ Positions Dataset](https://vicos.si/resources/jiujitsu/)
 > (ViCoS Lab, University of Ljubljana; Hudovernik & Skočaj, ACM MMSports'22):
 > 120,279 labelled frames of gi sparring filmed by 3 phone cameras, licensed
@@ -38,12 +42,13 @@
 | Fusion of both, no smoothing | 0.7485 |
 | **Fusion + HMM-Viterbi (frozen pipeline)** | **0.7691** |
 
-| | What it is | Where it comes from |
-|---|---|---|
-| **Trained by me** | Temporal pose network (TCN over 16-frame keypoint sequences of both athletes), trained from scratch | `phase2/` |
-| **Trained by me** | EfficientNet-B0 on crops around the athletes, fine-tuned from ImageNet | `phase2/` |
-| **Built by me** | Log-linear fusion of both models + HMM-Viterbi smoothing (transitions from the train split only); the evaluation | `phase2/` |
-| Pretrained, off the shelf | YOLO11 person detection and tracking, YOLO11-pose keypoints | Ultralytics |
+| Stage | What it does |
+|---|---|
+| Tracking | YOLO11 detects both athletes; the tracker keeps each identity through scrambles |
+| Pose | YOLO11-pose: 17 COCO keypoints per athlete |
+| Pose model | Temporal convolutional network over 16-frame keypoint sequences of both athletes, trained from scratch |
+| Image model | EfficientNet-B0 on a crop around the athletes, fine-tuned from ImageNet |
+| Fusion + smoothing | Log-linear fusion of both models, then HMM-Viterbi (transitions from the train split only) |
 
 ### Design decisions, and why
 
@@ -101,10 +106,10 @@ CC BY-NC-SA 4.0 (they inherit the dataset licence).
 
 ---
 
-## Phase 1: athlete tracker (pretrained YOLO11, built first)
+## Phase 1: athlete tracker (YOLO11, built first)
 
 Before the classifier, Roll Replay started as a tracker built in a weekend
-on pretrained Ultralytics models (`src/`): point it at a training clip and
+on Ultralytics YOLO11 (`src/`): point it at a training clip and
 it follows both athletes, draws their trails on the mat, and turns the roll
 into numbers (distance covered, time visible, where each fighter spent the
 roll). One fixed camera, no wearables, no multi-camera rig, no cloud.
@@ -113,7 +118,7 @@ roll). One fixed camera, no wearables, no multi-camera rig, no cloud.
 [![Ultralytics Tracker](https://img.shields.io/badge/tracker-Ultralytics_Tracker-orange.svg)](https://docs.ultralytics.com/modes/track/)
 [![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8.svg?logo=opencv&logoColor=white)](https://opencv.org/)
 
-![Roll Replay tracker demo: two grapplers tracked with trails on the mat](assets/demo.gif)
+![Roll Replay tracker demo: two grapplers tracked with trails on the mat](assets/image.gif)
 
 ### Tracker demo
 
