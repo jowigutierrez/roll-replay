@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PHASE2 = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(PHASE2, "src"))
 
-from phase2.clip_inference import prepare_window, run_clip
+from phase2.clip_inference import analysis_quality, prepare_window, run_clip
 
 HF_REPO = os.environ.get("BJJ_HF_REPO", "jowigutierrez/bjj-position-classifier")
 HF_REVISION = os.environ.get("BJJ_HF_REVISION") or None
@@ -60,6 +60,11 @@ def release_paths() -> dict:
     return {**paths, "source": f"hf://{HF_REPO}" + (f"@{HF_REVISION}" if HF_REVISION else "")}
 
 
+def _sec(t: float) -> str:
+    """Whole seconds as "3"; a fractional end (a clip's last partial second) as "9.7"."""
+    return f"{t:.0f}" if abs(t - round(t)) < 0.05 else f"{t:.1f}"
+
+
 def main():
     st.set_page_config(page_title="Roll Replay: BJJ positions", layout="wide")
     st.title("Roll Replay: BJJ position timeline from a video")
@@ -68,6 +73,13 @@ def main():
     st.info(f"Only **{MAX_SECONDS:.0f} seconds** are analysed (free CPU tier). "
             "Longer videos are trimmed automatically: pick the start time below. "
             f"Analysing {MAX_SECONDS:.0f} s takes a few minutes.")
+    example = os.path.join(HERE, "example_truth_vs_model.mp4")
+    if os.path.exists(example):
+        with st.expander("Example: a test camera the model never saw in training"):
+            st.video(example)
+            st.caption("Ljubljana BJJ Positions, test stream 13, frames 276–725: the model's "
+                       "call next to the ground truth. 87% of frames right on this clip "
+                       "(368 of 422); 0.7691 macro-F1 over the full test set.")
     up = st.file_uploader("Video (mp4 / mov)", type=["mp4", "mov", "m4v"])
     start = st.number_input("Start time (s)", min_value=0.0, value=0.0, step=1.0)
     run = st.button("Analyse", type="primary", disabled=up is None)
@@ -123,12 +135,22 @@ def main():
         result = run_clip(clip, os.path.join(work, "out"), start_s=clip_start,
                           duration_s=MAX_SECONDS, pose_checkpoint=rel["pose"],
                           crop_checkpoint=rel["crop"],
-                          transitions=rel["transitions"], log=log)
+                          transitions=rel["transitions"], log=log,
+                          # Phase 3: pick the athletes as a touching pair and veto
+                          # cut-off bystanders; abstain when nobody qualifies.
+                          # Pose fallback / refine stay off: they lowered accuracy
+                          # on the held-out ground-truth clip (phase3 report).
+                          selector_kw={"pair_select": True})
     except Exception as exc:  # noqa: BLE001 - show any pipeline failure in the UI, not a traceback
         status.update(label="Failed", state="error")
         st.error(f"The pipeline failed: {exc}")
         return
     status.update(label="Done", state="complete")
+    quality = analysis_quality(result)
+    if quality["status"] == "no_athletes":
+        st.warning(quality["message"])
+    elif quality["status"] == "low_coverage":
+        st.info(quality["message"])
 
     left, right = st.columns(2)
     with left:
@@ -145,11 +167,10 @@ def main():
         st.caption(f"Weights: {rel['source']}. Runtime "
                    f"{d['runtime_s'].get('total_s', 0):.0f} s on CPU.")
     st.subheader("Per second")
-    st.dataframe([{"time": f"{r['t_start']:.0f}-{r['t_end']:.0f} s",
+    st.dataframe([{"time": f"{_sec(r['t_start'])}-{_sec(r['t_end'])} s",
                    "class": r["class"] or "-", "position": r["family"] or "-",
                    "confidence": None if r["confidence"] is None else round(r["confidence"], 2)}
-                  for r in result["timeline_per_second"]
-                  if r["t_end"] - r["t_start"] >= 0.5],  # skip a clip's sliver of a last second
+                  for r in result["timeline_per_second"]],  # every row, as in the JSON
                  width="stretch")
     with open(result["outputs"]["json"]) as fh:
         st.download_button("Download JSON", fh.read(), file_name="positions.json",

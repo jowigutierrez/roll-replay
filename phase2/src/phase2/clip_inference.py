@@ -237,6 +237,7 @@ class TrackStats:
     contact: float       # fraction of its frames touching a similar-size box
     in_region: float     # fraction of frames whose feet are in the mat polygon
     score: float = 0.0
+    bottom_cut: float = 0.0  # phase3: fraction of frames as a cut-off foreground body
 
 
 def track_stats(frames_tracks, frame_size, polygon=None) -> dict:
@@ -267,7 +268,11 @@ def track_stats(frames_tracks, frame_size, polygon=None) -> dict:
             feet_in = (point_in_polygon((b[0] + b[2]) / 2, b[3], polygon)
                        if polygon else True)
             d = per.setdefault(int(r[0]), {"area": [], "hw": [], "touch": 0,
-                                           "in": 0})
+                                           "in": 0, "cut": 0})
+            # phase3: a head-and-shoulders body cut by the bottom edge, the
+            # whole box in the lower 40% of the frame (a spectator or the
+            # camera operator's neighbour in front of the lens)
+            d["cut"] += (b[3] >= h - 2) and (b[1] >= 0.6 * h)
             d["area"].append(areas[i] / (w * h))
             d["hw"].append(bh / bw)
             d["touch"] += touch
@@ -280,12 +285,12 @@ def track_stats(frames_tracks, frame_size, polygon=None) -> dict:
             track_id=tid, n=n, presence=n / n_frames,
             area=float(np.median(d["area"])), hw=float(np.median(hw)),
             upright=float(np.mean(hw > UPRIGHT_HW)), contact=d["touch"] / n,
-            in_region=d["in"] / n,
+            in_region=d["in"] / n, bottom_cut=d["cut"] / n,
         )
     return out
 
 
-def athlete_scores(stats: dict) -> dict:
+def athlete_scores(stats: dict, edge_penalty: bool = False) -> dict:
     """Athlete-likeness per track (higher = more likely an athlete).
 
     score = presence x relative size x groundedness x (0.5 + 0.5 contact)
@@ -303,6 +308,8 @@ def athlete_scores(stats: dict) -> dict:
         grounded = 1.0 - 0.75 * s.upright
         s.score = (s.presence * size * grounded
                    * (0.5 + 0.5 * s.contact) * s.in_region)
+        if edge_penalty:
+            s.score *= 1.0 - 0.9 * s.bottom_cut
         out[tid] = s.score
     return out
 
@@ -322,6 +329,7 @@ class Selection:
     held_frames: int = 0
     lost_frames: int = 0
     held: list = field(default_factory=list)      # per frame: region held
+    track_boxes: list = field(default_factory=list)  # phase3: per frame [(id, box)]
 
 
 def _seed_tracks(rows, seeds, frame_size):
@@ -375,6 +383,76 @@ def initial_athletes(stats: dict, frames_tracks, max_ids: int = 2) -> list:
     return chosen
 
 
+MIN_ATHLETE_SCORE = 0.08  # phase3: below this no track is taken as an athlete
+
+
+def initial_pair(stats: dict, frames_tracks, frame_size, max_ids: int = 2) -> list:
+    """Phase 3 automatic pick: score *pairs* of tracks instead of the best
+    single track plus its partner.
+
+    pair score = fraction of frames the two are both visible AND touching
+    (box gap <= 15% of the larger side) x sqrt(size_i x size_j) (relative
+    to the largest long-lived track) x groundedness of each (1 - 0.75 x
+    upright fraction) x centrality (1 - distance of the pair's centre from
+    the frame centre, in half-diagonals, floored at 0.3) x relative motion
+    bonus (0.5 + 0.5 x min(1, motion / median motion)) where motion is the
+    mean frame-to-frame change of the pair's box union. The referee
+    stands upright near the pair but rarely *touches* it for long, and a
+    spectator pair at the mat edge is smaller and off-centre. A single
+    track (merged box of entangled athletes) wins only if its own athlete
+    score beats the best pair score by 1.5x.
+    """
+    if not stats:
+        return []
+    w, h = frame_size
+    half_diag = 0.5 * float(np.hypot(w, h))
+    long_lived = [s.area for s in stats.values() if s.presence >= 0.2]
+    ref_area = max(long_lived) if long_lived else max(s.area for s in stats.values())
+    n = max(len(frames_tracks), 1)
+    co, cent, mot, last = {}, {}, {}, {}
+    for rows in frames_tracks:
+        rows = np.asarray(rows, dtype=np.float64).reshape(-1, 6)
+        for a in range(len(rows)):
+            for b in range(a + 1, len(rows)):
+                ba, bb = rows[a, 1:5], rows[b, 1:5]
+                side = max(ba[2] - ba[0], ba[3] - ba[1], bb[2] - bb[0], bb[3] - bb[1])
+                if box_gap(ba, bb) > 0.15 * side:
+                    continue
+                key = tuple(sorted((int(rows[a, 0]), int(rows[b, 0]))))
+                u = box_union([ba, bb])
+                c = np.array([(u[0] + u[2]) / 2, (u[1] + u[3]) / 2])
+                co[key] = co.get(key, 0) + 1
+                cent.setdefault(key, []).append(
+                    np.linalg.norm(c - np.array([w / 2, h / 2])) / half_diag)
+                if key in last:
+                    mot.setdefault(key, []).append(
+                        float(np.abs(u - last[key]).mean()) / max(side, 1.0))
+                last[key] = u
+    if not co:
+        if max(s.score for s in stats.values()) < MIN_ATHLETE_SCORE:
+            return []
+        return initial_athletes(stats, frames_tracks, max_ids)
+    med_m = np.median([np.mean(v) for v in mot.values()]) if mot else 0.0
+    best_pair, best = None, -1.0
+    for key, cnt in co.items():
+        sa, sb = stats[key[0]], stats[key[1]]
+        size = np.sqrt(min(1.0, sa.area / ref_area) * min(1.0, sb.area / ref_area))
+        grounded = (1 - 0.75 * sa.upright) * (1 - 0.75 * sb.upright)
+        centrality = max(0.3, 1.0 - float(np.median(cent[key])))
+        m = np.mean(mot[key]) if key in mot else 0.0
+        motion = 0.5 + 0.5 * min(1.0, m / med_m) if med_m > 0 else 1.0
+        sc = (cnt / n) * size * grounded * centrality * motion * min(sa.in_region, sb.in_region)
+        sc *= (1.0 - 0.9 * sa.bottom_cut) * (1.0 - 0.9 * sb.bottom_cut)
+        if sc > best:
+            best_pair, best = key, sc
+    single = max(stats.values(), key=lambda s: s.score)
+    if max(single.score, best) < MIN_ATHLETE_SCORE:
+        return []   # nobody athlete-like: report "no athletes", not a guess
+    if single.score > 1.5 * best:
+        return initial_athletes(stats, frames_tracks, max_ids)
+    return list(best_pair)
+
+
 class AthleteSelector:
     """Follows the athlete region frame to frame.
 
@@ -407,7 +485,9 @@ class AthleteSelector:
     def __init__(self, frame_size, fps: float, polygon=None, seeds=None,
                  seed_frame: int = 0, adopt_iou: float = 0.3,
                  hold_s: float = 3.0, drop_after_s: float = 3.0,
-                 young_s: float = 0.5, established_s: float = 1.0):
+                 young_s: float = 0.5, established_s: float = 1.0,
+                 pair_select: bool = False):
+        self.pair_select = pair_select
         self.frame_size = frame_size
         self.fps = fps
         self.polygon = polygon
@@ -424,7 +504,7 @@ class AthleteSelector:
                          for r in frames_tracks]
         n = len(frames_tracks)
         stats = track_stats(frames_tracks, self.frame_size, self.polygon)
-        scores = athlete_scores(stats)
+        scores = athlete_scores(stats, edge_penalty=self.pair_select)
         method = "auto"
         init, start = [], 0
         if self.seeds and n:
@@ -434,12 +514,13 @@ class AthleteSelector:
             if not init:
                 method = "auto (seeds matched no person)"
         if not init:
-            init = initial_athletes(stats, frames_tracks)
+            init = (initial_pair(stats, frames_tracks, self.frame_size)
+                    if self.pair_select else initial_athletes(stats, frames_tracks))
             start = next((f for f, rows in enumerate(frames_tracks)
                           if set(rows[:, 0].astype(int)) & set(init)), 0)
         sel = Selection(roi=[None] * n, athlete_ids=[[] for _ in range(n)],
                         rejected_boxes=[[] for _ in range(n)], method=method,
-                        held=[False] * n,
+                        held=[False] * n, track_boxes=[[] for _ in range(n)],
                         initial_ids=[int(t) for t in init],
                         scores={int(k): round(float(v), 4)
                                 for k, v in scores.items()})
@@ -449,6 +530,19 @@ class AthleteSelector:
                 self._follow(frames_tracks, range(start - 1, -1, -1), init,
                              scores, sel, first_box=frames_tracks[start])
         return sel
+
+    def _bystander_box(self, b, region) -> bool:
+        """Phase 3 adoption veto for a new track next to the athletes:
+        a body cut by the top edge while the athletes are not (a referee
+        or coach standing close to a high/handheld camera), a
+        head-and-shoulders body cut by the bottom edge, or an upright box
+        much taller than the athlete region (a person nearer the camera)."""
+        w, h = self.frame_size
+        top_cut = b[1] <= 0.01 * h and region[1] > 0.05 * h
+        bottom_cut = b[3] >= h - 2 and b[1] >= 0.6 * h
+        bh, rh = b[3] - b[1], region[3] - region[1]
+        upright = bh / max(b[2] - b[0], 1e-6) > UPRIGHT_HW
+        return top_cut or bottom_cut or (upright and bh > 1.6 * rh)
 
     def _feet_ok(self, b) -> bool:
         return (self.polygon is None
@@ -480,6 +574,8 @@ class AthleteSelector:
                         continue
                     if not self._feet_ok(b) or not plausible_athlete_box(b, last_roi):
                         continue
+                    if self.pair_select and self._bystander_box(b, last_roi):
+                        continue
                     side = max(b[2] - b[0], b[3] - b[1])
                     touching = box_gap(b, last_roi) <= 0.15 * side
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
@@ -504,8 +600,9 @@ class AthleteSelector:
                         present.remove(t)
                         sel.dropped.append((f, t))
             if not present and last_roi is None:
+                floor = MIN_ATHLETE_SCORE if self.pair_select else 0.0
                 cands = [t for t, b in boxes.items() if t not in rejected
-                         and scores.get(t, 0.0) > 0 and self._feet_ok(b)]
+                         and scores.get(t, 0.0) > floor and self._feet_ok(b)]
                 if cands:
                     t = max(cands, key=lambda c: scores[c])
                     athletes.add(t)
@@ -524,6 +621,8 @@ class AthleteSelector:
                 last_roi = None
                 sel.lost_frames += 1
             sel.athlete_ids[f] = sorted(present)
+            if sel.track_boxes:
+                sel.track_boxes[f] = list(boxes.items())
             sel.rejected_boxes[f] = [(t, b) for t, b in boxes.items()
                                      if t not in present]
 
@@ -559,6 +658,66 @@ def pick_skeletons(cands, roi, rejected_boxes, max_n: int = 2,
             scored.append((s, c))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [c for _, c in scored[:max_n]]
+
+
+def is_standing(kp, thr: float = 0.3, vert: float = 0.75) -> bool | None:
+    """Phase 3: True when at least one leg is vertical (hip above knee above
+    ankle, each segment within ~40 deg of vertical) and the torso, if
+    visible, is vertical too; None when no full leg is visible."""
+    def seg_vertical(a, b):
+        if kp[a, 2] < thr or kp[b, 2] < thr:
+            return None
+        d = kp[b, :2] - kp[a, :2]
+        n = float(np.hypot(*d))
+        return n > 1e-6 and d[1] > vert * n
+    legs = []
+    for hip, knee, ankle in ((11, 13, 15), (12, 14, 16)):
+        t, sh = seg_vertical(hip, knee), seg_vertical(knee, ankle)
+        if t is not None and sh is not None:
+            legs.append(t and sh)
+    if not legs:
+        return None
+    torso = [seg_vertical(sh, hp) for sh, hp in ((5, 11), (6, 12))]
+    torso = [v for v in torso if v is not None]
+    return any(legs) and (all(torso) if torso else True)
+
+
+def find_standing_bystanders(selection, all_cands, fps: float,
+                             min_stand: float = 0.6, min_other_ground: float = 0.5,
+                             min_s: float = 1.0) -> list:
+    """Phase 3 referee rejection by pose. An athlete track whose matched
+    skeleton (IoU >= 0.3 with the track box) stands in >= ``min_stand`` of
+    its frames while another skeleton in the region is NOT standing in >=
+    ``min_other_ground`` of those frames, over at least ``min_s`` seconds,
+    is a standing bystander (referee, judge, coach). Tracks whose box is
+    cut by the frame top look short and wide, which is how such a referee
+    passes the box-shape 'upright' test."""
+    per = {}
+    for f, ids in enumerate(selection.athlete_ids):
+        if len(ids) < 2 or not all_cands[f]:
+            continue
+        boxes = dict(selection.track_boxes[f]) if selection.track_boxes else {}
+        for t in ids:
+            b = boxes.get(t)
+            if b is None:
+                continue
+            m = max(all_cands[f], key=lambda c: box_iou(c["box"], b))
+            if box_iou(m["box"], b) < 0.3:
+                continue
+            st = is_standing(m["kpts"])
+            if st is None:
+                continue
+            others = [is_standing(c["kpts"]) for c in all_cands[f]
+                      if c is not m and frac_inside(c["box"], selection.roi[f]) > 0.5]
+            d = per.setdefault(t, [0, 0, 0])
+            d[0] += 1
+            d[1] += st
+            d[2] += st and any(o is False for o in others)
+    out = []
+    for t, (n, st, og) in per.items():
+        if n >= min_s * fps and st / n >= min_stand and og / max(st, 1) >= min_other_ground:
+            out.append(int(t))
+    return out
 
 
 def _pose_scale(kpts) -> float:
@@ -667,6 +826,90 @@ def assign_identities(per_frame, seeds=None, memory: int = 30,
     return poses, present, entangled, ambiguous
 
 
+def _lr_flip(kp):
+    from .data import COCO_FLIP_INDEX
+    return kp[COCO_FLIP_INDEX]
+
+
+def refine_poses(poses, present, max_fill: int = 4, kp_fill: int = 2,
+                 smooth: bool = True, lr_fix: bool = True, conf_thr: float = 0.3):
+    """Phase 3 temporal clean-up of the identity-ordered skeletons.
+
+    - L/R swap fix: a skeleton whose left/right-mirrored keypoints are much
+      closer (< 0.6x) to the same identity's previous pose is mirrored
+      back (an estimator L/R flip between two frames 33 ms apart);
+    - gap filling: an identity missing for at most ``max_fill`` frames
+      between two detections is linearly interpolated (confidence = 0.9 x
+      the lower end; flagged in ``filled``);
+    - joint filling: a joint below ``conf_thr`` whose own track is
+      confident within +-``kp_fill`` frames on both sides is interpolated;
+    - smoothing: confident joints get a centred [1, 2, 3, 2, 1] weighted
+      average over the confident neighbours within the same detection run.
+
+    Returns (poses, present, filled (T, 2) bool, stats dict).
+    """
+    P = poses.copy()
+    pr = present.copy()
+    T = len(P)
+    filled = np.zeros_like(pr)
+    stats = {"lr_fixed": 0, "frames_filled": 0, "joints_filled": 0}
+    for k in range(2):
+        if lr_fix:
+            last = None
+            for t in range(T):
+                if not pr[t, k]:
+                    continue
+                if last is not None and t - last <= 3:
+                    d0 = pose_distance(P[t, k], P[last, k])
+                    d1 = pose_distance(_lr_flip(P[t, k]), P[last, k])
+                    if np.isfinite(d0) and np.isfinite(d1) and d1 < 0.6 * d0 and d0 > 0.05:
+                        P[t, k] = _lr_flip(P[t, k])
+                        stats["lr_fixed"] += 1
+                last = t
+        idx = np.flatnonzero(pr[:, k])
+        for a, b in zip(idx[:-1], idx[1:]):
+            if 1 < b - a <= max_fill + 1:
+                for t in range(a + 1, b):
+                    w = (t - a) / (b - a)
+                    P[t, k, :, :2] = (1 - w) * P[a, k, :, :2] + w * P[b, k, :, :2]
+                    P[t, k, :, 2] = 0.9 * np.minimum(P[a, k, :, 2], P[b, k, :, 2])
+                    pr[t, k] = True
+                    filled[t, k] = True
+                    stats["frames_filled"] += 1
+        conf = P[:, k, :, 2]
+        for j in range(NUM_KEYPOINTS):
+            for t in range(T):
+                if not pr[t, k] or conf[t, j] >= conf_thr:
+                    continue
+                lo = next((u for u in range(t - 1, max(-1, t - kp_fill - 1), -1)
+                           if pr[u, k] and conf[u, j] >= conf_thr), None)
+                hi = next((u for u in range(t + 1, min(T, t + kp_fill + 1))
+                           if pr[u, k] and conf[u, j] >= conf_thr), None)
+                if lo is None or hi is None:
+                    continue
+                w = (t - lo) / (hi - lo)
+                P[t, k, j, :2] = (1 - w) * P[lo, k, j, :2] + w * P[hi, k, j, :2]
+                P[t, k, j, 2] = conf_thr
+                stats["joints_filled"] += 1
+        if smooth:
+            src = P[:, k].copy()
+            wts = np.array([1, 2, 3, 2, 1], dtype=np.float64)
+            for t in range(T):
+                if not pr[t, k]:
+                    continue
+                for j in range(NUM_KEYPOINTS):
+                    if src[t, j, 2] < conf_thr:
+                        continue
+                    acc, wsum = np.zeros(2), 0.0
+                    for o, wt in zip(range(-2, 3), wts):
+                        u = t + o
+                        if 0 <= u < T and pr[u, k] and src[u, j, 2] >= conf_thr:
+                            acc += wt * src[u, j, :2]
+                            wsum += wt
+                    P[t, k, j, :2] = acc / wsum
+    return P, pr, filled, stats
+
+
 # ---------------------------------------------------------------------------
 # Classifier inputs and outputs
 # ---------------------------------------------------------------------------
@@ -769,6 +1012,35 @@ def time_in_position(labels, frame_dt: float) -> dict:
 
     return {"by_class_s": r(by_class), "by_family_s": r(by_family),
             "no_prediction_s": round(float((labels < 0).sum()) * frame_dt, 2)}
+
+
+MIN_BOTH_SKELETONS = 0.5  # below this share of frames the timeline is flagged
+
+
+def analysis_quality(result: dict, min_both: float = MIN_BOTH_SKELETONS) -> dict:
+    """How far to trust a ``run_clip`` result, for the demo UI.
+
+    ``no_athletes``: no frame was classified (nobody looked like a grappling
+    pair, e.g. the athletes are tiny or the only large people are
+    spectators), so there is no timeline at all, by design. ``low_coverage``:
+    both athletes' skeletons were found in fewer than ``min_both`` of the
+    frames, so many labels rest on one skeleton or on held/filled poses.
+    """
+    d = result["diagnostics"]
+    n = max(int(d.get("frames", 0)), 1)
+    classified = int(d.get("members", {}).get("frames_classified", 0))
+    both = int(d.get("pose", {}).get("frames_2_skeletons", 0)) / n
+    if classified == 0:
+        return {"status": "no_athletes", "both_skeletons": round(both, 3),
+                "message": "No athletes found in this window: no two people grappling "
+                           "were detected (they may be too small, too far from the "
+                           "camera, or off screen). No positions are shown rather "
+                           "than a guess."}
+    if both < min_both:
+        return {"status": "low_coverage", "both_skeletons": round(both, 3),
+                "message": f"Both athletes were found in only {100 * both:.0f}% of "
+                           "the frames. Treat this timeline with extra caution."}
+    return {"status": "ok", "both_skeletons": round(both, 3), "message": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +1167,20 @@ def video_duration(path: str) -> float:
     return info["frames"] / info["fps"] if info["fps"] > 0 else 0.0
 
 
+MIN_WINDOW_S = 1.0  # shortest window worth running the pipeline on
+
+
+def first_frame_ok(path: str) -> bool:
+    """True if at least one frame of ``path`` decodes."""
+    import cv2
+
+    cap = cv2.VideoCapture(path)
+    try:
+        return bool(cap.isOpened() and cap.read()[0])
+    finally:
+        cap.release()
+
+
 def prepare_window(src: str, out_path: str, start_s: float = 0.0,
                    max_s: float = 10.0, max_side: int = 1280, fps: float = TRAINING_FPS,
                    timeout_s: float = 300.0) -> dict:
@@ -908,13 +1194,14 @@ def prepare_window(src: str, out_path: str, start_s: float = 0.0,
     ``start_s``, ``end_s`` (the window actually analysed, in the source's
     time), ``trimmed`` (True if the source was longer than the window) and
     ``reencoded`` (True if ``path`` is the ffmpeg cut). Raises ValueError if
-    the start is past the end of the video."""
+    less than ``MIN_WINDOW_S`` is left after the start, or the cut holds no
+    decodable frame, so the model never runs on an empty clip."""
     dur = video_duration(src)
     if dur <= 0:
         raise ValueError("could not read the video's length")
-    if start_s < 0 or start_s >= dur:
-        raise ValueError(f"start time {start_s:.1f} s is past the end of the video "
-                         f"({dur:.1f} s)")
+    if start_s < 0 or dur - start_s < MIN_WINDOW_S:
+        raise ValueError(f"start time {start_s:.1f} s leaves less than {MIN_WINDOW_S:g} s "
+                         f"to analyse (the video is {dur:.1f} s long); pick an earlier start")
     end = min(dur, start_s + max_s)
     out = {"source_duration_s": round(dur, 3), "start_s": round(start_s, 3),
            "end_s": round(end, 3), "trimmed": dur > start_s + max_s + 1e-3,
@@ -930,6 +1217,9 @@ def prepare_window(src: str, out_path: str, start_s: float = 0.0,
     r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout_s)
     if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(f"could not cut the video with ffmpeg: {r.stderr.strip()[-300:]}")
+    if not first_frame_ok(out_path):
+        raise ValueError(f"no frames between {start_s:.1f} s and {end:.1f} s; "
+                         "pick an earlier start")
     out.update(path=out_path, reencoded=True)
     return out
 
@@ -985,10 +1275,46 @@ def track_people(video, indices, detector="yolo11s.pt", tracker=TRACKER_CONFIG,
     return out
 
 
+def _dedupe(cands, iou: float = 0.6):
+    """Greedy NMS over pose candidates (highest conf first)."""
+    out = []
+    for c in sorted(cands, key=lambda c: -c["conf"]):
+        if all(box_iou(c["box"], o["box"]) < iou for o in out):
+            out.append(c)
+    return out
+
+
+def _pose_cands(model, crop, x1, y1, imgsz, conf, device, flip=False):
+    """Pose detections on ``crop`` in full-frame pixels (optionally on the
+    horizontally flipped crop, keypoints mapped back and L/R re-indexed)."""
+    from .data import COCO_FLIP_INDEX
+
+    img = crop[:, ::-1] if flip else crop
+    r = model.predict(np.ascontiguousarray(img), imgsz=imgsz, conf=conf,
+                      device=device, verbose=False)[0]
+    out = []
+    if r.keypoints is None or not len(r.boxes):
+        return out
+    kp = r.keypoints.data.cpu().numpy().copy()
+    bx = r.boxes.xyxy.cpu().numpy().copy()
+    if flip:
+        w = crop.shape[1]
+        kp[..., 0] = w - 1 - kp[..., 0]
+        kp = kp[:, COCO_FLIP_INDEX]
+        bx = np.stack([w - 1 - bx[:, 2], bx[:, 1], w - 1 - bx[:, 0], bx[:, 3]], 1)
+    kp[..., 0] += x1
+    kp[..., 1] += y1
+    bx += np.array([x1, y1, x1, y1])
+    for k in range(len(bx)):
+        out.append({"box": bx[k], "conf": float(r.boxes.conf[k]),
+                    "kpts": kp[k].astype(np.float32)})
+    return out
+
+
 def estimate_poses(video, indices, selection: Selection, frame_size,
                    pose_model="yolo11s-pose.pt", imgsz: int = 640,
                    margin: float = 0.25, min_side: float = 256.0,
-                   device="cpu", log=print):
+                   device="cpu", log=print, fallback: bool = False):
     """Stage 4: YOLO11-pose on an upscaled crop around the athlete region.
 
     While the selector is only *holding* a region (no athlete box
@@ -1003,6 +1329,8 @@ def estimate_poses(video, indices, selection: Selection, frame_size,
     model = YOLO(pose_model)
     chosen = [[] for _ in indices]
     raw = np.zeros(len(indices), dtype=np.int64)
+    fallback_used = np.zeros(len(indices), dtype=bool)
+    all_cands = [[] for _ in indices]
     t0 = time.time()
     prev = None   # union of the previous frame's chosen skeleton boxes
     for pos, _, frame in iter_frames(video, indices):
@@ -1018,23 +1346,33 @@ def estimate_poses(video, indices, selection: Selection, frame_size,
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
             continue
-        r = model.predict(crop, imgsz=imgsz, conf=0.25, device=device,
-                          verbose=False)[0]
-        cands = []
-        if r.keypoints is not None and len(r.boxes):
-            kp = r.keypoints.data.cpu().numpy().copy()  # (n, 17, 3)
-            kp[..., 0] += x1
-            kp[..., 1] += y1
-            bx = r.boxes.xyxy.cpu().numpy() + np.array([x1, y1, x1, y1])
-            for k in range(len(bx)):
-                cands.append({"box": bx[k], "conf": float(r.boxes.conf[k]),
-                              "kpts": kp[k].astype(np.float32)})
-        raw[pos] = len(cands)
-        chosen[pos] = pick_skeletons(cands, roi, selection.rejected_boxes[pos])
+        rej = selection.rejected_boxes[pos]
+        if not fallback:
+            cands = _pose_cands(model, crop, x1, y1, imgsz, 0.25, device)
+            raw[pos] = len(cands)
+            chosen[pos] = pick_skeletons(cands, roi, rej)
+        else:
+            # phase3 fallbacks, only where the normal pick finds < 2:
+            # (1) the same pass at a low detector threshold (0.1) with a
+            # lower pick score; (2) the horizontally flipped crop.
+            cands = _pose_cands(model, crop, x1, y1, imgsz, 0.1, device)
+            raw[pos] = sum(c["conf"] >= 0.25 for c in cands)
+            chosen[pos] = pick_skeletons([c for c in cands if c["conf"] >= 0.25],
+                                         roi, rej)
+            all_cands[pos] = cands
+            if len(chosen[pos]) < 2:
+                pool = cands + _pose_cands(model, crop, x1, y1, imgsz, 0.1,
+                                           device, flip=True)
+                all_cands[pos] = _dedupe(pool)
+                chosen[pos] = pick_skeletons(all_cands[pos], roi, rej,
+                                             min_score=0.06)
+                fallback_used[pos] = len(chosen[pos]) > 0
         prev = (box_union([c["box"] for c in chosen[pos]]) if chosen[pos]
                 else (prev if held else None))
         if (pos + 1) % 300 == 0:
             log(f"  posed {pos + 1}/{len(indices)} frames ({time.time() - t0:.0f}s)")
+    if fallback:
+        return chosen, raw, fallback_used, all_cands
     return chosen, raw
 
 
@@ -1216,7 +1554,9 @@ def run_clip(video, out_dir, target_fps=TRAINING_FPS, start_s=0.0,
              detector="yolo11s.pt", pose_model="yolo11s-pose.pt",
              det_imgsz=640, pose_imgsz=640, device="cpu", render=True,
              transitions=TRANSITIONS_PATH, pose_checkpoint=None,
-             crop_checkpoint=None, log=None) -> dict:
+             crop_checkpoint=None, log=None, pose_fallback=False,
+             refine=False, selector_kw=None, tracker=None,
+             reject_standing=False) -> dict:
     """Run every stage on one video; write ``<stem>_positions.json`` and
     (``render``) ``<stem>_annotated.mp4`` in ``out_dir``. Returns the JSON.
 
@@ -1256,13 +1596,14 @@ def run_clip(video, out_dir, target_fps=TRAINING_FPS, start_s=0.0,
     log("stage 1/5: person tracking")
     frames_tracks = _cached_tracks(
         os.path.join(out_dir, f"{stem}_tracks.npz"), video, indices, detector,
-        det_imgsz, device, log)
+        det_imgsz, device, log, tracker=tracker or TRACKER_CONFIG)
     runtime["tracking_s"] = round(time.time() - t, 1)
 
     t = time.time()
     seed_frame = int(np.searchsorted(times, seed_time_s)) if seeds else 0
     selector = AthleteSelector(frame_size, eff_fps, polygon=polygon,
-                               seeds=seeds, seed_frame=seed_frame)
+                               seeds=seeds, seed_frame=seed_frame,
+                               **(selector_kw or {}))
     sel = selector.run(frames_tracks)
     runtime["selection_s"] = round(time.time() - t, 2)
     log(f"stage 2/5: athletes {sel.initial_ids} ({sel.method}); "
@@ -1271,10 +1612,23 @@ def run_clip(video, out_dir, target_fps=TRAINING_FPS, start_s=0.0,
 
     t = time.time()
     log("stage 3/5: pose on the athlete region")
-    chosen, raw_pose_counts = estimate_poses(
+    out_pose = estimate_poses(
         video, indices, sel, frame_size, pose_model, imgsz=pose_imgsz,
-        device=device, log=log)
+        device=device, log=log, fallback=pose_fallback)
+    chosen, raw_pose_counts = out_pose[0], out_pose[1]
+    fallback_used = out_pose[2] if pose_fallback else np.zeros(len(indices), bool)
+    bystanders = []
+    if reject_standing and pose_fallback:
+        bystanders = find_standing_bystanders(sel, out_pose[3], eff_fps)
+        if bystanders:
+            log(f"  phase3: standing bystander track(s) {bystanders} rejected")
+            _drop_tracks(sel, bystanders, chosen, out_pose[3])
     poses, present, entangled, ambiguous = assign_identities(chosen, seeds=seeds)
+    present_raw = present.copy()
+    filled = np.zeros_like(present)
+    refine_stats = {}
+    if refine:
+        poses, present, filled, refine_stats = refine_poses(poses, present)
     runtime["pose_s"] = round(time.time() - t, 1)
 
     t = time.time()
@@ -1346,6 +1700,12 @@ def run_clip(video, out_dir, target_fps=TRAINING_FPS, start_s=0.0,
                 poses[present][..., 2].mean()) if present.any() else 0.0, 3),
             "entangled_frames": int(entangled.sum()),
             "ambiguous_identity_frames": int(ambiguous.sum()),
+            "phase3": {"pose_fallback": bool(pose_fallback), "refine": bool(refine),
+                       "selector_kw": selector_kw or {},
+                       "frames_fallback_used": int(fallback_used.sum()),
+                       "standing_bystanders_rejected": bystanders,
+                       "frames_2_detected_before_fill": int(present_raw.all(1).sum()),
+                       **refine_stats},
         },
         "fps_motion_check": {
             "clip_median_lag1": None if motion is None else round(motion, 4),
@@ -1386,24 +1746,54 @@ def run_clip(video, out_dir, target_fps=TRAINING_FPS, start_s=0.0,
         os.path.join(out_dir, f"{stem}_frames.npz"), source_index=indices,
         times=times, labels=labels, conf=conf, poses=poses, present=present,
         entangled=entangled, ambiguous=ambiguous, frames_classified=frames_p,
+        present_raw=present_raw, filled=filled, fallback_used=fallback_used,
+        roi=np.array([r if r is not None else [np.nan] * 4 for r in sel.roi],
+                     dtype=np.float64).reshape(-1, 4),
+        athlete_ids=np.array([",".join(map(str, a)) for a in sel.athlete_ids]),
         p_pose=p_pose, p_crop=p_crop, fused=fused)
     return result
 
 
-def _cached_tracks(path, video, indices, detector, imgsz, device, log):
+def _drop_tracks(sel, drop, chosen, all_cands):
+    """Phase 3: remove ``drop`` track ids from the selection after the pose
+    stage and re-pick each affected frame's skeletons from its cached pose
+    candidates (region = the remaining athlete boxes)."""
+    drop = set(drop)
+    for f in range(len(sel.athlete_ids)):
+        boxes = dict(sel.track_boxes[f]) if sel.track_boxes else {}
+        if not drop & set(sel.athlete_ids[f]):
+            continue
+        keep = [t for t in sel.athlete_ids[f] if t not in drop]
+        sel.athlete_ids[f] = keep
+        sel.rejected_boxes[f] = [(t, b) for t, b in boxes.items() if t not in keep]
+        if keep:
+            sel.roi[f] = box_union([boxes[t] for t in keep])
+        cands = all_cands[f]
+        pick = pick_skeletons([c for c in cands if c["conf"] >= 0.25], sel.roi[f],
+                              sel.rejected_boxes[f])
+        if len(pick) < 2:
+            pick = pick_skeletons(cands, sel.roi[f], sel.rejected_boxes[f],
+                                  min_score=0.06)
+        chosen[f] = pick
+    sel.dropped += [(-1, t) for t in sorted(drop)]
+
+
+def _cached_tracks(path, video, indices, detector, imgsz, device, log,
+                   tracker=TRACKER_CONFIG):
     """Tracks from ``path`` when it was made with the same video, frames,
     detector and size; otherwise track and save them there."""
     key = json.dumps([os.path.abspath(video), os.path.getsize(video),
                       os.path.basename(detector), imgsz, DET_CONF,
-                      len(indices), int(indices[0]), int(indices[-1])])
+                      len(indices), int(indices[0]), int(indices[-1])]
+                     + ([] if tracker == TRACKER_CONFIG else [os.path.basename(tracker)]))
     if os.path.exists(path):
         with np.load(path, allow_pickle=False) as z:
             if str(z["key"]) == key:
                 log(f"  reusing tracks from {path}")
                 rows = z["rows"]
                 return [rows[rows[:, 0] == i, 1:] for i in range(len(indices))]
-    tracks = track_people(video, indices, detector, imgsz=imgsz, device=device,
-                          log=log)
+    tracks = track_people(video, indices, detector, tracker=tracker, imgsz=imgsz,
+                          device=device, log=log)
     rows = np.concatenate([np.c_[np.full(len(r), i), r] for i, r in enumerate(tracks)
                            if len(r)] or [np.zeros((0, 7))])
     np.savez_compressed(path, key=np.array(key), rows=rows)
